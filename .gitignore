@@ -1,0 +1,8 @@
+.DS_Store
+.env
+.env.local
+*.log
+bot
+/bin/
+vendor/
+task.md
