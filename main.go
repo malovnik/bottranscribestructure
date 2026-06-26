@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -35,9 +36,29 @@ func main() {
 	log.Printf("bot stopped")
 }
 
-// runPolling drives the Telegram long-polling loop. Each update is handled
-// in its own goroutine so a slow Deepgram/Gemini call cannot block the loop.
+// runPolling drives the Telegram long-polling loop. Posts are pushed onto a
+// FIFO queue drained by a single worker, so audio is transcribed strictly in
+// arrival order and Telegram sends are serialized — a burst of forwarded
+// messages can neither reorder the replies nor trip send rate limits. Polling
+// keeps fetching updates while the worker chews through the backlog.
 func runPolling(ctx context.Context, tg *Telegram, handler *Handler) {
+	queue := make(chan *Message, 256)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for post := range queue {
+			if ctx.Err() != nil {
+				continue
+			}
+			processPost(ctx, handler, post)
+		}
+	}()
+	defer func() {
+		close(queue)
+		wg.Wait()
+	}()
+
 	var offset int64
 	backoff := time.Second
 	const maxBackoff = 30 * time.Second
@@ -80,17 +101,26 @@ func runPolling(ctx context.Context, tg *Telegram, handler *Handler) {
 			if u.ChannelPost == nil {
 				continue
 			}
-			post := u.ChannelPost
-			go func() {
-				defer func() {
-					if r := recover(); r != nil {
-						log.Printf("panic in handler: %v", r)
-					}
-				}()
-				handler.HandleChannelPost(ctx, post)
-			}()
+			// Enqueue in arrival order. If the worker is still busy the send
+			// blocks, applying natural backpressure without losing order.
+			select {
+			case queue <- u.ChannelPost:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}
+}
+
+// processPost handles a single channel post with panic recovery, so one bad
+// post cannot take down the worker goroutine.
+func processPost(ctx context.Context, handler *Handler, post *Message) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("panic in handler: %v", r)
+		}
+	}()
+	handler.HandleChannelPost(ctx, post)
 }
 
 // runHealthServer exposes a minimal /health endpoint on $PORT so Railway
